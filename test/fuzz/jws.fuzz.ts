@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Mirrors FuzzVerify of the Go jws package: arbitrary or mutated input never throws
-// anything but SignatureError and never verifies unless it is a JWS that was signed:
-// the valid signed mandates of the conformance cases (SPEC-v0 section 7.1) and detached
-// signatures made here with the private test keys (section 9.5).
+// anything but SignatureError and never verifies unless it signs what a key holder signed:
+// the header and payload of the valid signed mandates of the conformance cases (SPEC-v0
+// section 7.1), and the header of the detached signatures made here with the private test
+// keys (section 9.5). The signature itself is not compared: ES256 signatures are random, so
+// one message has many valid ones, and the cases carry more than one (g67 is a valid
+// signature followed by a zero octet; without it, it verifies, and rightly so). The Go test
+// compares the whole text because it signs with Ed25519 only, whose signatures are unique.
 import assert from "node:assert/strict";
 import { createPrivateKey, sign } from "node:crypto";
 import fc from "fast-check";
@@ -22,10 +26,12 @@ const privateKeys = (JSON.parse(specFile("conformance/keys/test-keys.private.jso
 // What may verify under the test keys: the valid cases, and the signatures of cases that are
 // invalid only because of their own key set (SPEC-v0 section 7.1, g59 to g104).
 const TEST_KEYS = "conformance/keys/test-keys.json";
-const valid = new Set(
-  signedCases.filter((c) => c.issuer === ISSUER && (c.expected === "valid" || c.keys !== TEST_KEYS)).map((c) => c.jws as string),
-);
-if (valid.size === 0) throw new Error("no valid signed mandate in conformance/signed-v0.json");
+const validJws = signedCases.filter((c) => c.issuer === ISSUER && (c.expected === "valid" || c.keys !== TEST_KEYS)).map((c) => c.jws as string);
+if (validJws.length === 0) throw new Error("no valid signed mandate in conformance/signed-v0.json");
+
+/** What a JWS signs: its protected header and its payload (RFC 7515 section 5.2). */
+const signingInput = (jws: string): string => jws.split(".").slice(0, 2).join(".");
+const signedInputs = new Set(validJws.map(signingInput));
 
 const b64 = (text: string) => Buffer.from(text, "utf8").toString("base64url");
 
@@ -52,8 +58,17 @@ const signedDetached = new Set(privateKeys.map((jwk) => {
   }
   throw new Error(`no detached signature with ${jwk.kid} verifies`);
 }));
+/** The headers of the detached signatures: what a detached JWS over PAYLOAD may carry. */
+const signedHeaders = new Set([...signedDetached].map((jws) => jws.split(".")[0]));
 
-const seeds = [...signedCases.map((c) => c.jws as string), ...signedDetached, "", "..", "a.b.c", "eyJhbGciOiJub25lIiwia2lkIjoiayJ9..", [...valid][0]! + "A"];
+// g67 without its trailing zero octet: a second valid signature over the message of g02,
+// found by the scheduled fuzzing (issue #55); it must verify and pass the check below.
+const g67 = signedCases.find((c) => c.id === "g67")?.jws as string | undefined;
+if (g67 === undefined) throw new Error("conformance/signed-v0.json has no case g67");
+const [g67Header, g67Payload, g67Signature] = g67.split(".") as [string, string, string];
+const g67Valid = `${g67Header}.${g67Payload}.${Buffer.from(g67Signature, "base64url").subarray(0, -1).toString("base64url")}`;
+
+const seeds = [...signedCases.map((c) => c.jws as string), g67Valid, ...signedDetached, "", "..", "a.b.c", "eyJhbGciOiJub25lIiwia2lkIjoiayJ9..", validJws[0]! + "A"];
 
 // A JWS assembled from parts of the seeds, headers with other members, and arbitrary parts.
 const parts = seeds.flatMap((s) => s.split("."));
@@ -73,14 +88,15 @@ function rejected(e: unknown, ...defined: (new (...args: never[]) => Error)[]): 
 fuzz("jws", input, (text) => {
   try {
     const mandate = verifySigned(text, ISSUER, keys);
-    assert.ok(valid.has(text), `verifySigned accepted ${JSON.stringify(text)}`);
+    assert.ok(signedInputs.has(signingInput(text)), `verifySigned accepted ${JSON.stringify(text)}`);
     assert.equal(mandate.issuer, ISSUER);
   } catch (e) {
     rejected(e, SignatureError);
   }
   try {
     verifyDetached(text, PAYLOAD, keys);
-    assert.ok(signedDetached.has(text), `verifyDetached accepted ${JSON.stringify(text)}`);
+    const [header, payload] = text.split(".");
+    assert.ok(payload === "" && signedHeaders.has(header), `verifyDetached accepted ${JSON.stringify(text)}`);
   } catch (e) {
     rejected(e, SignatureError);
   }
